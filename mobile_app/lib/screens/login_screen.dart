@@ -4,11 +4,14 @@ import 'dart:convert';
 import '../constants.dart';
 import 'student_dashboard.dart';
 import 'teacher_dashboard.dart';
+import 'admin_dashboard.dart';
 import 'signup_screen.dart';
 
 class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+
   @override
-  _LoginScreenState createState() => _LoginScreenState();
+  State<LoginScreen> createState() => _LoginScreenState();
 }
 
 class _LoginScreenState extends State<LoginScreen> {
@@ -17,11 +20,20 @@ class _LoginScreenState extends State<LoginScreen> {
 
   bool isLoading = false;
   bool _isObscure = true;
-
   String selectedRole = 'student';
 
+  @override
+  void dispose() {
+    usernameController.dispose();
+    passwordController.dispose();
+    super.dispose();
+  }
+
   Future<void> loginUser() async {
-    if (usernameController.text.isEmpty || passwordController.text.isEmpty) {
+    final username = usernameController.text.trim();
+    final password = passwordController.text;
+
+    if (username.isEmpty || password.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text("Please enter Username and Password!"),
@@ -31,24 +43,24 @@ class _LoginScreenState extends State<LoginScreen> {
       return;
     }
 
-    setState(() {
-      isLoading = true;
-    });
+    setState(() => isLoading = true);
 
     try {
       final response = await http.post(
         Uri.parse('${AppConfig.backendUrl}/login/'),
         headers: {"Content-Type": "application/json"},
         body: jsonEncode({
-          "username": usernameController.text,
-          "password": passwordController.text,
+          "username": username,
+          "password": password,
           "role": selectedRole,
         }),
       );
 
+      if (!mounted) return;
       final data = jsonDecode(response.body);
 
       if (data['status'] == 'Success') {
+        final loggedInUser = (data['username'] ?? username).toString();
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text("Login Successful!"),
@@ -56,12 +68,19 @@ class _LoginScreenState extends State<LoginScreen> {
           ),
         );
 
-        if (selectedRole == 'teacher') {
+        if (selectedRole == 'admin') {
+          Navigator.pushReplacement(
+            context,
+            MaterialPageRoute(
+              builder: (context) => AdminDashboard(adminUsername: loggedInUser),
+            ),
+          );
+        } else if (selectedRole == 'teacher') {
           Navigator.pushReplacement(
             context,
             MaterialPageRoute(
               builder: (context) =>
-                  TeacherDashboard(teacherUsername: usernameController.text),
+                  TeacherDashboard(teacherUsername: loggedInUser),
             ),
           );
         } else {
@@ -70,18 +89,21 @@ class _LoginScreenState extends State<LoginScreen> {
             MaterialPageRoute(
               builder: (context) => StudentDashboard(
                 studentName: data['name'] ?? "Student",
-                rollNumber: usernameController.text,
+                rollNumber: loggedInUser,
               ),
             ),
           );
         }
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(data['message']), backgroundColor: Colors.red),
+          SnackBar(
+            content: Text(data['message'] ?? "Login failed"),
+            backgroundColor: Colors.red,
+          ),
         );
       }
     } catch (e) {
-      print("Login Error: $e");
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text("Connection Error!"),
@@ -89,10 +111,50 @@ class _LoginScreenState extends State<LoginScreen> {
         ),
       );
     } finally {
-      setState(() {
-        isLoading = false;
-      });
+      if (mounted) {
+        setState(() => isLoading = false);
+      }
     }
+  }
+
+  Widget _buildRoleTab({
+    required String role,
+    required String label,
+    required IconData icon,
+    required BorderRadius borderRadius,
+  }) {
+    final isSelected = selectedRole == role;
+    return Expanded(
+      child: GestureDetector(
+        onTap: () => setState(() => selectedRole = role),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          decoration: BoxDecoration(
+            color: isSelected ? Colors.blueAccent : Colors.grey[200],
+            borderRadius: borderRadius,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 20,
+                color: isSelected ? Colors.white : Colors.black87,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  color: isSelected ? Colors.white : Colors.black87,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -108,87 +170,42 @@ class _LoginScreenState extends State<LoginScreen> {
               Image.asset(
                 'assets/login_icon.png',
                 width: 400,
-                height: 250,
+                height: 230,
                 fit: BoxFit.contain,
               ),
-              // const SizedBox(height: 10),
-              // const Text(
-              //   "ATTEND AI",
-              //   style: TextStyle(
-              //     fontSize: 24,
-              //     fontWeight: FontWeight.bold,
-              //     color: Colors.blueAccent,
-              //   ),
-              // ),
-              // const SizedBox(height: 30),
+              const SizedBox(height: 15),
 
-              // Toggle Button
+              // 3-Way Role Selector
               Row(
-                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Expanded(
-                    child: GestureDetector(
-                      onTap: () => setState(() => selectedRole = 'student'),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(vertical: 15),
-                        decoration: BoxDecoration(
-                          color: selectedRole == 'student'
-                              ? Colors.blueAccent
-                              : Colors.grey[200],
-                          borderRadius: const BorderRadius.only(
-                            topLeft: Radius.circular(10),
-                            bottomLeft: Radius.circular(10),
-                          ),
-                        ),
-                        child: Center(
-                          child: Text(
-                            "👨‍🎓 Student",
-                            style: TextStyle(
-                              color: selectedRole == 'student'
-                                  ? Colors.white
-                                  : Colors.black,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 16,
-                            ),
-                          ),
-                        ),
-                      ),
+                  _buildRoleTab(
+                    role: 'student',
+                    label: 'Student',
+                    icon: Icons.school,
+                    borderRadius: const BorderRadius.only(
+                      topLeft: Radius.circular(10),
+                      bottomLeft: Radius.circular(10),
                     ),
                   ),
-                  Expanded(
-                    child: GestureDetector(
-                      onTap: () => setState(() => selectedRole = 'teacher'),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(vertical: 15),
-                        decoration: BoxDecoration(
-                          color: selectedRole == 'teacher'
-                              ? Colors.blueAccent
-                              : Colors.grey[200],
-                          borderRadius: const BorderRadius.only(
-                            topRight: Radius.circular(10),
-                            bottomRight: Radius.circular(10),
-                          ),
-                        ),
-                        child: Center(
-                          child: Text(
-                            "👨‍🏫 Teacher",
-                            style: TextStyle(
-                              color: selectedRole == 'teacher'
-                                  ? Colors.white
-                                  : Colors.black,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 16,
-                            ),
-                          ),
-                        ),
-                      ),
+                  _buildRoleTab(
+                    role: 'teacher',
+                    label: 'Teacher',
+                    icon: Icons.person,
+                    borderRadius: BorderRadius.zero,
+                  ),
+                  _buildRoleTab(
+                    role: 'admin',
+                    label: 'Admin',
+                    icon: Icons.admin_panel_settings,
+                    borderRadius: const BorderRadius.only(
+                      topRight: Radius.circular(10),
+                      bottomRight: Radius.circular(10),
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 30),
+              const SizedBox(height: 25),
 
-              // Username Field
               TextField(
                 controller: usernameController,
                 decoration: InputDecoration(
@@ -203,23 +220,19 @@ class _LoginScreenState extends State<LoginScreen> {
               TextField(
                 controller: passwordController,
                 obscureText: _isObscure,
+                onSubmitted: (_) => loginUser(),
                 decoration: InputDecoration(
                   labelText: 'Password',
                   prefixIcon: const Icon(Icons.lock),
-
-                  // Aankh wala icon
                   suffixIcon: IconButton(
                     icon: Icon(
                       _isObscure ? Icons.visibility_off : Icons.visibility,
                       color: Colors.grey,
                     ),
                     onPressed: () {
-                      setState(() {
-                        _isObscure = !_isObscure;
-                      });
+                      setState(() => _isObscure = !_isObscure);
                     },
                   ),
-
                   border: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(10),
                   ),
@@ -227,7 +240,6 @@ class _LoginScreenState extends State<LoginScreen> {
               ),
               const SizedBox(height: 25),
 
-              // Login Button
               isLoading
                   ? const CircularProgressIndicator()
                   : ElevatedButton(
@@ -246,8 +258,6 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
 
               const SizedBox(height: 15),
-
-              // Signup Navigation
               TextButton(
                 onPressed: () {
                   Navigator.push(

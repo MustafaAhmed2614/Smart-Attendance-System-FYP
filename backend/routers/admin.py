@@ -5,8 +5,8 @@ from fastapi import UploadFile, File, Form, HTTPException
 import os
 import shutil
 from fastapi.responses import FileResponse
-from PIL import Image
-
+import io
+from PIL import Image, ImageOps
 router = APIRouter(
     prefix="/admin",
     tags=["Admin Dashboard"]
@@ -101,60 +101,65 @@ async def register_student(
     name: str = Form(...),
     image: UploadFile = File(...)
 ):
+    conn = None
     try:
-        if not image:
-            raise HTTPException(status_code=400, detail="No image uploaded.")
+        clean_name = name.strip()
+        clean_roll = roll_number.strip()
+        if not clean_name or not clean_roll:
+            raise HTTPException(status_code=400, detail="Name and roll number are required.")
+        if any(ch in clean_name + clean_roll for ch in ("/", "\\", "\x00")) or ".." in clean_name + clean_roll:
+            raise HTTPException(status_code=400, detail="Invalid characters in name or roll number.")
+
+        contents = await image.read()
+        if not contents:
+            raise HTTPException(status_code=400, detail="Uploaded image is empty (0 bytes).")
+
+        try:
+            with Image.open(io.BytesIO(contents)) as img:
+                img.load()
+                img = ImageOps.exif_transpose(img).convert("RGB")
+                img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+                normalized = img.copy()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Corrupt or unreadable image file.")
 
         STUDENTS_DIR = "students_pics"
         os.makedirs(STUDENTS_DIR, exist_ok=True)
+        file_path = os.path.join(STUDENTS_DIR, f"{clean_name}_{clean_roll}_front.jpg")
+        normalized.save(file_path, format="JPEG", optimize=True, quality=90)
 
-        file_name = f"{name}_{roll_number}_front.jpg"
-        file_path = os.path.join(STUDENTS_DIR, file_name)
-
-        # 1. Image bytes save karein
-        contents = await image.read()
-        with open(file_path, "wb") as f:
-            f.write(contents)
-
-        # 🚀 2. Image Resize & Compression (Lag fix karne ke liye)
-        try:
-            img = Image.open(file_path)
-            img = img.resize((300, 300), Image.Resampling.LANCZOS)
-            img.save(file_path, optimize=True, quality=85)
-        except Exception as img_err:
-            print(f"Image optimization warning: {img_err}")
-
-        # 3. Purana PKL cache delete karein taake AI naya face learn kar sakay
         for f in os.listdir(STUDENTS_DIR):
             if f.endswith(".pkl"):
                 os.remove(os.path.join(STUDENTS_DIR, f))
 
-        # 4. Database mein status update/insert karein
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM students WHERE roll_number = ?", (roll_number,))
+        cursor.execute("SELECT * FROM students WHERE roll_number = ?", (clean_roll,))
         if cursor.fetchone():
             cursor.execute(
                 "UPDATE students SET name = ?, face_status = 'Registered' WHERE roll_number = ?",
-                (name, roll_number)
+                (clean_name, clean_roll)
             )
         else:
             cursor.execute(
                 "INSERT INTO students (name, roll_number, face_status) VALUES (?, ?, 'Registered')",
-                (name, roll_number)
+                (clean_name, clean_roll)
             )
         conn.commit()
-        conn.close()
 
         return {
-            "status": "success", 
-            "message": f"Student {name} registered successfully!",
+            "status": "success",
+            "message": f"Student {clean_name} registered successfully!",
             "saved_path": file_path
         }
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
         return {"status": "error", "message": f"Registration failed: {str(e)}"}
-@router.get("/student-detail/{roll_number}")
+    finally:
+        if conn:
+            conn.close()@router.get("/student-detail/{roll_number}")
 async def get_student_detail(roll_number: str):
     conn = get_db_connection()
     cursor = conn.cursor()

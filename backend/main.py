@@ -19,7 +19,9 @@ from pydantic import BaseModel
 from db.database import init_db, get_db_connection
 from services.ai_engine import recognize_faces
 from routers import admin
-
+import json
+from typing import Optional
+from PIL import Image, ImageOps
 # Initialize App & Middleware
 app = FastAPI(title="Smart Attendance AI Engine")
 
@@ -66,6 +68,7 @@ class AdminStudentCreate(BaseModel):
     name: str
     roll_number: str
     course_name: str
+    admin_username: Optional[str] = None
 
 
 # ==========================================
@@ -76,60 +79,159 @@ class AdminStudentCreate(BaseModel):
 def read_root():
     return {"message": "Smart Attendance AI Engine is Live!"}
 
+def verify_admin_user(username: Optional[str]) -> bool:
+    if not username or not username.strip():
+        return False
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT role FROM users WHERE username = ?", (username.strip(),))
+    row = cursor.fetchone()
+    conn.close()
+    return bool(row and str(row["role"]).strip().lower() == "admin")
 
+
+def _sanitize_filename_part(value: str, label: str) -> str:
+    clean = value.strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail=f"{label} cannot be empty.")
+    if any(ch in clean for ch in ("/", "\\", "\x00")) or ".." in clean:
+        raise HTTPException(status_code=400, detail=f"Invalid characters in {label}.")
+    return clean
+
+
+def _validate_and_normalize_image(raw_bytes: bytes, label: str, max_size: int = 1024) -> Image.Image:
+    if not raw_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label} image is empty (0 bytes). Please recapture."
+        )
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.load()
+            img = ImageOps.exif_transpose(img)
+            img = img.convert("RGB")
+            img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+            return img.copy()
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label} image is corrupt or unreadable. Please recapture."
+        )
 # ==========================================
 # STUDENT REGISTRATION & ATTENDANCE ENDPOINTS
 # ==========================================
 
 @app.post("/register")
 async def register_student(
-    name: str = Form(...), 
+    admin_username: str = Form(...),
+    name: str = Form(...),
     roll_number: str = Form(...),
+    course_names: str = Form("[]"),
     front_image: UploadFile = File(...),
     left_image: UploadFile = File(...),
     right_image: UploadFile = File(...),
     up_image: UploadFile = File(...),
     smile_image: UploadFile = File(...)
 ):
-    try:
-        print(f"\n--- 📥 NEW FACE REGISTRATION: {name} ({roll_number}) ---")
-        os.makedirs("./students_pics", exist_ok=True)
-        files_to_save = {
-            f"{name}_{roll_number}_front.jpg": front_image,
-            f"{name}_{roll_number}_left.jpg": left_image,
-            f"{name}_{roll_number}_right.jpg": right_image,
-            f"{name}_{roll_number}_up.jpg": up_image,
-            f"{name}_{roll_number}_smile.jpg": smile_image
-        }
+    if not verify_admin_user(admin_username):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: only Admin can register students."
+        )
 
-        for file_name, file_obj in files_to_save.items():
-            file_path = os.path.join("./students_pics", file_name)
-            print(f"📸 Saving photo to: {file_path}")
-            with open(file_path, "wb") as buffer:
-                shutil.copyfileobj(file_obj.file, buffer)
-            
-        print("🗑️ Deleting old PKL cache so AI learns new faces...")
+    clean_name = _sanitize_filename_part(name, "Student name")
+    clean_roll = _sanitize_filename_part(roll_number, "Roll number")
+
+    try:
+        parsed_courses = json.loads(course_names) if course_names else []
+        if not isinstance(parsed_courses, list):
+            parsed_courses = []
+    except Exception:
+        parsed_courses = []
+
+    clean_courses = []
+    seen = set()
+    for c in parsed_courses:
+        c_str = str(c).strip()
+        if c_str and c_str not in seen:
+            seen.add(c_str)
+            clean_courses.append(c_str)
+
+    uploads = {
+        "front": front_image,
+        "left": left_image,
+        "right": right_image,
+        "up": up_image,
+        "smile": smile_image,
+    }
+
+    # Pehle paanchon images memory mein verify hongi — koi corrupt file disk par nahi jayegi
+    normalized_images = {}
+    for angle, upload in uploads.items():
+        raw_bytes = await upload.read()
+        normalized_images[angle] = _validate_and_normalize_image(
+            raw_bytes, angle.capitalize(), max_size=1024
+        )
+
+    conn = None
+    try:
+        print(f"\n--- ADMIN REGISTRATION by {admin_username}: {clean_name} ({clean_roll}) ---")
+        os.makedirs("./students_pics", exist_ok=True)
+
+        for angle, pil_img in normalized_images.items():
+            file_path = os.path.join("./students_pics", f"{clean_name}_{clean_roll}_{angle}.jpg")
+            pil_img.save(file_path, format="JPEG", quality=90, optimize=True)
+
+        # Purana PKL cache delete taake ArcFace naya face foran learn kar le
         for f in os.listdir("./students_pics"):
             if f.endswith(".pkl"):
                 os.remove(os.path.join("./students_pics", f))
-                
+
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute(
-            "UPDATE students SET face_status = 'Registered' WHERE roll_number = ?", 
-            (roll_number,)
-        )
+
+        cursor.execute("SELECT roll_number FROM students WHERE roll_number = ?", (clean_roll,))
+        if cursor.fetchone():
+            cursor.execute(
+                "UPDATE students SET name = ?, face_status = 'Registered' WHERE roll_number = ?",
+                (clean_name, clean_roll)
+            )
+        else:
+            cursor.execute(
+                "INSERT INTO students (name, roll_number, face_status) VALUES (?, ?, 'Registered')",
+                (clean_name, clean_roll)
+            )
+
+        enrolled_now = []
+        for cname in clean_courses:
+            cursor.execute(
+                "SELECT 1 FROM enrollments WHERE roll_number = ? AND TRIM(course_name) = ?",
+                (clean_roll, cname)
+            )
+            if not cursor.fetchone():
+                cursor.execute(
+                    "INSERT INTO enrollments (roll_number, course_name) VALUES (?, ?)",
+                    (clean_roll, cname)
+                )
+                enrolled_now.append(cname)
+
         conn.commit()
-        conn.close()
+        print(f"REGISTRATION SUCCESSFUL FOR {clean_name} | Newly enrolled: {enrolled_now}\n")
+        return {
+            "status": "Success",
+            "message": f"{clean_name} registered successfully!",
+            "enrolled_courses": clean_courses
+        }
 
-        print(f"✅ REGISTRATION SUCCESSFUL FOR {name}\n")
-        return {"status": "Success", "message": f"Face Registered for {name}!"}
-    
+    except HTTPException:
+        raise
     except Exception as e:
-        print("\n‼️ ‼️ REGISTRATION ERROR ‼️ ‼️")
-        traceback.print_exc() 
-        return {"status": "Error", "message": str(e)}
-
+        print("\nREGISTRATION ERROR:")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if conn:
+            conn.close()
 
 @app.post("/detect-attendance/")
 async def detect_attendance(
@@ -145,8 +247,9 @@ async def detect_attendance(
     file_path = os.path.join(ATTENDANCE_IMG_DIR, filename) 
     
     try:
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        raw_bytes = await file.read()
+        pil_img = _validate_and_normalize_image(raw_bytes, "Attendance", max_size=1920)
+        pil_img.save(file_path, format="JPEG", quality=92)
         final_names = recognize_faces(file_path)
 
         img_base64 = None 
@@ -476,38 +579,48 @@ def get_teacher_courses(username: str):
 
 @app.post("/admin/add-student/")
 def admin_add_student(student: AdminStudentCreate):
+    # Web portal compatibility ke liye optional; mobile Admin username bhejta hai
+    if student.admin_username is not None and not verify_admin_user(student.admin_username):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: only Admin can enroll students."
+        )
+
+    clean_name = student.name.strip()
+    clean_roll = student.roll_number.strip()
+    clean_course = student.course_name.strip()
+    if not clean_name or not clean_roll or not clean_course:
+        return {"status": "Error", "message": "Name, roll number, and course are required."}
+
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM students WHERE roll_number = ?", (student.roll_number,))
-        existing_student = cursor.fetchone()
-        
-        if not existing_student:
+        cursor.execute("SELECT * FROM students WHERE roll_number = ?", (clean_roll,))
+        if not cursor.fetchone():
             cursor.execute(
                 "INSERT INTO students (name, roll_number, face_status) VALUES (?, ?, ?)",
-                (student.name, student.roll_number, "Pending")
+                (clean_name, clean_roll, "Pending")
             )
 
         cursor.execute(
-            "SELECT * FROM enrollments WHERE roll_number = ? AND course_name = ?",
-            (student.roll_number, student.course_name)
+            "SELECT * FROM enrollments WHERE roll_number = ? AND TRIM(course_name) = ?",
+            (clean_roll, clean_course)
         )
-        already_enrolled = cursor.fetchone()
-
-        if already_enrolled:
-            conn.close()
-            return {"status": "Error", "message": f"Student {student.name} is already enrolled in {student.course_name}!"}
+        if cursor.fetchone():
+            return {"status": "Error", "message": f"Student {clean_name} is already enrolled in {clean_course}!"}
 
         cursor.execute(
             "INSERT INTO enrollments (roll_number, course_name) VALUES (?, ?)",
-            (student.roll_number, student.course_name)
+            (clean_roll, clean_course)
         )
         conn.commit()
-        conn.close()
-        return {"status": "Success", "message": f"Student {student.name} enrolled in {student.course_name}!"}
-        
+        return {"status": "Success", "message": f"Student {clean_name} enrolled in {clean_course}!"}
     except Exception as e:
         return {"status": "Error", "message": str(e)}
+    finally:
+        if conn:
+            conn.close()
 
 
 @app.get("/pending-students/{course_name}")
@@ -519,15 +632,16 @@ def get_pending_students(course_name: str):
             SELECT s.name, s.roll_number 
             FROM students s
             JOIN enrollments e ON s.roll_number = e.roll_number
-            WHERE e.course_name = ? AND s.face_status = 'Pending'
-        ''', (course_name,))
+            WHERE TRIM(e.course_name) = ? AND s.face_status = 'Pending'
+        ''', (course_name.strip(),))
         pending_students = cursor.fetchall()
         conn.close()
-        
+
         student_list = [{"name": row["name"], "roll_number": row["roll_number"]} for row in pending_students]
         return {"status": "Success", "pending_students": student_list}
     except Exception as e:
         return {"status": "Error", "message": str(e)}
+
 
 
 @app.post("/toggle-attendance/")
