@@ -63,12 +63,18 @@ class UserLogin(BaseModel):
 class CourseCreate(BaseModel):
     course_name: str
     teacher_username: str
+    admin_username: str
 
 class AdminStudentCreate(BaseModel):
     name: str
     roll_number: str
     course_name: str
     admin_username: Optional[str] = None
+
+class TeacherCreate(BaseModel):
+    username: str
+    password: str
+    admin_username: str
 
 
 # ==========================================
@@ -529,21 +535,123 @@ def get_my_attendance(roll_number: str):
         return {"status": "Error", "message": str(e)}
 
 
-@app.post("/add-course/")
-def add_course(course: CourseCreate):
+@app.get("/admin/teachers")
+def get_all_teachers():
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute(
+            "SELECT username FROM users WHERE LOWER(TRIM(role)) = 'teacher' ORDER BY username"
+        )
+        teachers = [row["username"] for row in cursor.fetchall()]
+        return {"status": "Success", "teachers": teachers}
+    except Exception as e:
+        return {"status": "Error", "message": str(e), "teachers": []}
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.post("/add-course/")
+def add_course(course: CourseCreate):
+    if not verify_admin_user(course.admin_username):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: only Admin can create courses."
+        )
+
+    clean_course = course.course_name.strip()
+    clean_teacher = course.teacher_username.strip()
+
+    if not clean_course or not clean_teacher:
+        return {"status": "Error", "message": "Course name and teacher are required."}
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            "SELECT username FROM users WHERE TRIM(username) = ? AND LOWER(TRIM(role)) = 'teacher'",
+            (clean_teacher,)
+        )
+        teacher_row = cursor.fetchone()
+        if not teacher_row:
+            return {"status": "Error", "message": f"Teacher '{clean_teacher}' not found."}
+
+        exact_teacher_username = teacher_row["username"]
+
+        cursor.execute(
+            "SELECT 1 FROM courses WHERE LOWER(TRIM(course_name)) = LOWER(?)",
+            (clean_course,)
+        )
+        if cursor.fetchone():
+            return {"status": "Error", "message": f"Course '{clean_course}' already exists!"}
+
+        cursor.execute(
             "INSERT INTO courses (course_name, teacher_username) VALUES (?, ?)",
-            (course.course_name, course.teacher_username)
+            (clean_course, exact_teacher_username)
         )
         conn.commit()
-        conn.close()
-        return {"status": "Success", "message": f"Course '{course.course_name}' added successfully!"}
+        return {
+            "status": "Success",
+            "message": f"Course '{clean_course}' assigned to {exact_teacher_username}!"
+        }
     except Exception as e:
         return {"status": "Error", "message": str(e)}
+    finally:
+        if conn:
+            conn.close()
 
+@app.post("/admin/add-teacher/")
+def add_teacher(teacher: TeacherCreate):
+    if not verify_admin_user(teacher.admin_username):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: only Admin can add faculty accounts."
+        )
+
+    clean_username = teacher.username.strip()
+    raw_password = teacher.password
+
+    if not clean_username or not raw_password:
+        return {"status": "Error", "message": "Username and password are required."}
+    if len(raw_password) < 3:
+        return {"status": "Error", "message": "Password must be at least 3 characters."}
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # Case-insensitive duplicate check (Asif vs asif collision na ho)
+        cursor.execute(
+            "SELECT 1 FROM users WHERE LOWER(TRIM(username)) = LOWER(?)",
+            (clean_username,)
+        )
+        if cursor.fetchone():
+            return {
+                "status": "Error",
+                "message": f"Username '{clean_username}' already exists!"
+            }
+
+        hashed_password = get_password_hash(raw_password)
+        cursor.execute(
+            "INSERT INTO users (username, password, role) VALUES (?, ?, 'teacher')",
+            (clean_username, hashed_password)
+        )
+        conn.commit()
+        return {
+            "status": "Success",
+            "message": f"Faculty account '{clean_username}' created!",
+            "username": clean_username
+        }
+    except Exception as e:
+        return {"status": "Error", "message": str(e)}
+    finally:
+        if conn:
+            conn.close()
 
 @app.get("/my-courses/{teacher_username}")
 def get_my_courses(teacher_username: str):
